@@ -7,5 +7,7 @@ module.exports = {
     zaptecTokenRefreshInterval: 24*60*60*1000, // 24h
     silentDays: ['Saturday', 'Sunday'], // No notifications on Saturday and Sunday
     showChargingdata: false,
+    chargeHistoryScope: null, // exactly one Zaptec ID when detailed history is enabled
+    chargeHistoryDays: 7,
     iconSet: 2 // 1: unicode circles, 2: unicode icons, 3: slack emojis
 };
