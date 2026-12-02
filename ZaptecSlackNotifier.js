@@ -3,6 +3,7 @@ const axios = require("axios");
 const { WebClient } = require('@slack/web-api');
 require('dotenv').config();
 const config = require('./config');
+const { getArchivedSessions, safeZaptecError, DAY_MS } = require('./archivedSessions');
 
 
 // Get configuration from environment variables
@@ -48,7 +49,7 @@ async function refreshBearerToken() {
         bearerToken = response.data.access_token;
         logWithTimestamp("Successfully refreshed Zaptec bearer token.");
     } catch (error) {
-        console.error("Failed to refresh Zaptec token:", error);
+        console.error("Failed to refresh Zaptec token:", safeZaptecError(error));
     }
 }
 
@@ -108,7 +109,7 @@ async function checkChargerAvailability() {
         const chargers = response.data.Data;
         logWithTimestamp(`Found ${chargers.length} chargers.`);
 
-        var excludedDevices = EXCLUDE_DEVICES.split(',');
+        const excludedDevices = (EXCLUDE_DEVICES || '').split(',');
         for (let charger of chargers) {
             if (excludedDevices.includes(charger.Name)) {
                 logWithTimestamp(`Ignoring ${charger.Name}.`);
@@ -168,78 +169,67 @@ async function checkChargerAvailability() {
 
         previousFreeChargerCount = freeChargersCount;
     } catch (error) {
-        console.error("Failed to fetch charger data:", error);
+        console.error("Failed to fetch charger data:", safeZaptecError(error));
     }
 }
 
 
-let lastChargeDate;  
+const seenSessions = new Map();
+let historyInitialized = false;
+let historyInFlight = false;
 
 async function getChargeHistory() {
-    if (!config.showChargingdata)
-        return;
+    if (!config.showChargingdata || !bearerToken || historyInFlight) return;
 
-    logWithTimestamp("Fetching charge history...");
-
+    historyInFlight = true;
     try {
-        const response = await axios.get("https://api.zaptec.com/api/chargehistory", {
-            headers: {
-                "Authorization": `Bearer ${bearerToken}`,
-                "accept": "application/json"
-            }
-        });
-
-        const currentChargeHistory = response.data.Data;  
-
-        // If this is the initial run or the charge history has changed since the last run
-        if (currentChargeHistory.length > 0 && 
-            (!lastChargeDate || lastChargeDate !== currentChargeHistory[0].StartDateTime)) {
-            logWithTimestamp(`Fetched charge history for ${currentChargeHistory.length} entries.`);
-            lastCharge = currentChargeHistory[0];
-
-            var startDate = new Date(lastCharge.StartDateTime + "Z");
-            var endDate = new Date(lastCharge.EndDateTime + "Z");
-
-            // Format the start date and time using 24-hour format
-            const formattedStartDate = new Intl.DateTimeFormat(undefined, {
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false
-            }).format(startDate);
-
-            // Format the end date and time using 24-hour format
-            const formattedEndDate = new Intl.DateTimeFormat(undefined, {
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false
-            }).format(endDate);
-
-            let chargeTime = (endDate-startDate)/1000/60;
-            let chargeTimeStr = `${(chargeTime/60).toFixed(0)}h ${(chargeTime%60).toFixed(0)}m`;
-            let avgChargePower = (lastCharge.Energy/(chargeTime/60));
-
-            const message = `* *Duration:* ${(chargeTime/60).toFixed(0)}h ${(chargeTime%60).toFixed(0)}m\n`+
-            `* *Time:* ${formattedStartDate} - ${formattedEndDate}\n`+
-            `* *Energy charged:* ${lastCharge.Energy.toFixed(1)} kWh (avg ${avgChargePower.toFixed(2)} kW)\n`+
-            `* *Charger:* ${lastCharge.DeviceName.replace(` ${COMPANY_NAME}`, "")}\n`+
-            `* *Token:* ${lastCharge.TokenName}\n`+
-            `* *ExternallyEnded:* ${lastCharge.ExternallyEnded}`;
-
-
-            if (lastChargeDate || !config.silentStart) {
-                await notifyPersonal("Your charging session is complete:"  + "\n" + message)
-                .catch(err => console.error("Failed to send Slack notification:", err));
-            }
-            lastChargeDate = lastCharge.StartDateTime;
+        const now = new Date();
+        const days = config.chargeHistoryDays ?? 7;
+        const sessions = await getArchivedSessions(axios, bearerToken, config.chargeHistoryScope, days, now);
+        for (const [id, endTime] of seenSessions) {
+            if (endTime < now.getTime() - days * DAY_MS) seenSessions.delete(id);
         }
+
+        const excludedDevices = (EXCLUDE_DEVICES || '').split(',');
+        const eligible = sessions.filter(session => !excludedDevices.includes(session.deviceName));
+        const unseen = eligible.filter(session => !seenSessions.has(session.id));
+        const toNotify = historyInitialized ? unseen.reverse() : config.silentStart ? [] : unseen.slice(0, 1);
+        for (const session of toNotify) {
+            await notifyPersonal(formatChargeSummary(session));
+        }
+        for (const session of eligible) {
+            seenSessions.set(session.id, Date.parse(session.endDateTime));
+        }
+        historyInitialized = true;
     } catch (error) {
-        console.error("Failed to fetch charge history:", error);
+        console.error("Failed to fetch charge history:", safeZaptecError(error));
+    } finally {
+        historyInFlight = false;
     }
+}
+
+function formatChargeSummary(session) {
+    const startDate = new Date(session.startDateTime);
+    const endDate = new Date(session.endDateTime);
+    const durationHours = (endDate - startDate) / 3600000;
+    const minutes = Math.round(durationHours * 60);
+    const format = new Intl.DateTimeFormat(undefined, {
+        hour: '2-digit', minute: '2-digit', hour12: false, timeZone: config.timeZone
+    });
+    const charger = session.deviceName || session.chargerId || "Unknown";
+    const chargerName = COMPANY_NAME ? charger.replace(` ${COMPANY_NAME}`, "") : charger;
+    return [
+        "Your charging session is complete:",
+        `* *Duration:* ${Math.floor(minutes / 60)}h ${minutes % 60}m`,
+        `* *Time:* ${format.format(startDate)} - ${format.format(endDate)}`,
+        `* *Energy charged:* ${session.energy.toFixed(1)} kWh (avg ${(session.energy / durationHours).toFixed(2)} kW)`,
+        `* *Charger:* ${chargerName}`
+    ].join("\n");
 }
 
 async function notifyPersonal(message) {
     if (!SLACK_WEBHOOK_PRIVATE_URL) {
-        notifySlack(message);
+        await notifySlack(message);
     } else {
         try {
             await axios.post(SLACK_WEBHOOK_PRIVATE_URL, {
@@ -247,9 +237,9 @@ async function notifyPersonal(message) {
                 icon_url: SLACKBOT_ICON,
                 username: SLACKBOT_NAME
             });
-            logWithTimestamp("Sent private Slack notification:\n"+ message);
+            logWithTimestamp("Sent private Slack notification.");
         } catch (error) {
-            console.error("Failed to send private Slack notification:", error);
+            console.error("Failed to send private Slack notification:", safeZaptecError(error));
         } 
     }
 }
@@ -278,12 +268,12 @@ async function notifySlack(message) {
         });
         logWithTimestamp("Sent Slack notification:\n"+ message);
     } catch (error) {
-        console.error("Failed to send Slack notification:", error);
+        console.error("Failed to send Slack notification:", safeZaptecError(error));
     }
 }
 
 
-(async () => {
+async function start() {
     await refreshBearerToken().catch(err => console.error("Initial token refresh failed:", err));
     await checkChargerAvailability().catch(err => console.error("Initial charger check failed:", err));
     await getChargeHistory().catch(err => console.error("Initial charge history fetch failed:", err)); 
@@ -301,11 +291,14 @@ async function notifySlack(message) {
     }, config.zaptecTokenRefreshInterval);
 
     logWithTimestamp("Zaptec Slack Notifier is now running!");
-})();
+}
+
+if (require.main === module) start();
 
 module.exports = {
     refreshBearerToken,
     checkChargerAvailability,
-    getChargeHistory
+    getChargeHistory,
+    start
 };
 //@Created By Pierre Gode
