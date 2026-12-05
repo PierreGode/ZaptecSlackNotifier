@@ -64,6 +64,24 @@ SLACK_WEBHOOK_PRIVATE_URL= can be used to post charge complete notifications to 
 SLACKBOT_ICON / SLACKBOT_NAME allows you to control the appearance of the messages from the app instead of having to do it in the slack setup.
 EXCLUDE_DEVICES= can be used to ignore devices that you have access to, but don't want to have included in the slack notifications
 
+## Detailed completion summaries (optional)
+
+In `config.js`, set `showChargingdata: true`, `chargeHistoryDays: 7` (range 1–90),
+and one `chargeHistoryScope`, for example:
+
+```js
+chargeHistoryScope: { chargerId: "YOUR_ZAPTEC_CHARGER_UUID" },
+```
+
+Use the Zaptec UUID, not the serial number. Alternatively use `installationId`
+for an owned installation or `authorizedUserId` for the signed-in user's own
+sessions. A charger or installation scope requires owner access. Choose a scope
+whose session details are appropriate for the configured Slack audience. Detailed
+summaries retain the private webhook or existing public fallback; the fallback
+still respects silent hours and days. The provider may archive a session after
+the charger stops. No RFID token names are sent. Charger availability and the
+basic stopped-charging messages do not need a history scope.
+
 ## Running the Notifier
 Once you've set up the configurations, run the notifier using:
 ```
